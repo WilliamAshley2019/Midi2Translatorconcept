@@ -1,0 +1,543 @@
+// ============================================================================
+// MPE Translator VST3 Plugin
+// Converts MPE MIDI to multi-channel MIDI for FL Studio
+// 
+// Chain: MPE Controller -> FL Studio -> MPE Translator VST3 -> Your Synth VST3
+// ============================================================================
+
+#include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/ivstevents.h"
+#include "pluginterfaces/vst/ivstmidicontrollers.h"
+#include "public.sdk/source/vst/vstaudioeffect.h"
+#include <map>
+#include <queue>
+#include <array>
+#include <chrono>
+
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+
+// ============================================================================
+// Voice State Tracking
+// ============================================================================
+
+struct VoiceState {
+    bool active = false;
+    uint8_t noteNumber = 0;
+    uint8_t velocity = 0;
+    uint8_t masterChannel = 0;
+    int32_t pitchbend = 0;        // -8192 to +8191
+    uint8_t pressure = 0;          // 0-127
+    uint8_t timbre = 64;           // CC74, default center
+    int64_t allocTime = 0;
+    
+    // Additional CCs for expression
+    std::array<uint8_t, 128> cc;
+    
+    VoiceState() {
+        cc.fill(0);
+    }
+};
+
+// ============================================================================
+// MPE Voice Allocator
+// ============================================================================
+
+class MPEVoiceAllocator {
+public:
+    MPEVoiceAllocator() : nextVoice(0) {
+        for (int i = 0; i < 15; i++) {
+            voices[i].active = false;
+        }
+        noteToVoice.clear();
+    }
+    
+    // Allocate a voice channel for incoming note
+    // Returns voice index (0-14) or -1 if allocation failed
+    int allocateVoice(uint8_t noteNum, uint8_t masterCh) {
+        // Try to find free voice
+        for (int i = 0; i < 15; i++) {
+            int voiceIdx = (nextVoice + i) % 15;
+            if (!voices[voiceIdx].active) {
+                voices[voiceIdx].active = true;
+                voices[voiceIdx].noteNumber = noteNum;
+                voices[voiceIdx].masterChannel = masterCh;
+                voices[voiceIdx].pitchbend = 0;
+                voices[voiceIdx].pressure = 0;
+                voices[voiceIdx].timbre = 64;
+                voices[voiceIdx].allocTime = getTimestamp();
+                voices[voiceIdx].cc.fill(0);
+                
+                noteToVoice[noteNum] = voiceIdx;
+                nextVoice = (voiceIdx + 1) % 15;
+                
+                return voiceIdx;
+            }
+        }
+        
+        // All voices busy - steal oldest
+        int oldestIdx = 0;
+        int64_t oldestTime = voices[0].allocTime;
+        
+        for (int i = 1; i < 15; i++) {
+            if (voices[i].allocTime < oldestTime) {
+                oldestTime = voices[i].allocTime;
+                oldestIdx = i;
+            }
+        }
+        
+        // Remove old note mapping and create new one
+        noteToVoice.erase(voices[oldestIdx].noteNumber);
+        
+        voices[oldestIdx].active = true;
+        voices[oldestIdx].noteNumber = noteNum;
+        voices[oldestIdx].masterChannel = masterCh;
+        voices[oldestIdx].pitchbend = 0;
+        voices[oldestIdx].pressure = 0;
+        voices[oldestIdx].timbre = 64;
+        voices[oldestIdx].allocTime = getTimestamp();
+        voices[oldestIdx].cc.fill(0);
+        
+        noteToVoice[noteNum] = oldestIdx;
+        nextVoice = (oldestIdx + 1) % 15;
+        
+        return oldestIdx;
+    }
+    
+    void releaseVoice(uint8_t noteNum) {
+        auto it = noteToVoice.find(noteNum);
+        if (it != noteToVoice.end()) {
+            voices[it->second].active = false;
+            noteToVoice.erase(it);
+        }
+    }
+    
+    int findVoiceByNote(uint8_t noteNum) {
+        auto it = noteToVoice.find(noteNum);
+        return (it != noteToVoice.end()) ? it->second : -1;
+    }
+    
+    VoiceState& getVoice(int voiceIdx) {
+        return voices[voiceIdx];
+    }
+    
+    void resetAllVoices() {
+        for (int i = 0; i < 15; i++) {
+            voices[i].active = false;
+        }
+        noteToVoice.clear();
+        nextVoice = 0;
+    }
+    
+private:
+    std::array<VoiceState, 15> voices;  // 15 voice channels (MIDI ch 2-16)
+    std::map<uint8_t, int> noteToVoice; // Note number -> voice index
+    int nextVoice;
+    
+    int64_t getTimestamp() {
+        return std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    }
+};
+
+// ============================================================================
+// MPE Translator Processor (Audio Processing Side)
+// ============================================================================
+
+class MPETranslatorProcessor : public AudioEffect {
+public:
+    MPETranslatorProcessor() {
+        setControllerClass(FUID(0x12345678, 0x12345678, 0x12345678, 0x12345679));
+    }
+    
+    tresult PLUGIN_API initialize(FUnknown* context) override {
+        tresult result = AudioEffect::initialize(context);
+        if (result != kResultOk)
+            return result;
+        
+        // This is a MIDI effect - no audio processing
+        // Add audio busses (required by VST3 spec even for MIDI-only)
+        addAudioInput(STR16("Stereo In"), SpeakerArr::kStereo);
+        addAudioOutput(STR16("Stereo Out"), SpeakerArr::kStereo);
+        
+        // Add event input/output
+        addEventInput(STR16("MIDI In"), 16);  // 16 channels
+        addEventOutput(STR16("MIDI Out"), 16);
+        
+        return kResultOk;
+    }
+    
+    tresult PLUGIN_API process(ProcessData& data) override {
+        // Pass through audio unchanged
+        if (data.numInputs > 0 && data.numOutputs > 0) {
+            for (int32 i = 0; i < data.numOutputs; i++) {
+                for (int32 ch = 0; ch < data.outputs[i].numChannels; ch++) {
+                    if (data.inputs[0].channelBuffers32[ch] != data.outputs[i].channelBuffers32[ch]) {
+                        memcpy(data.outputs[i].channelBuffers32[ch],
+                               data.inputs[0].channelBuffers32[ch],
+                               data.numSamples * sizeof(float));
+                    }
+                }
+            }
+        }
+        
+        // Process MIDI events
+        if (data.inputEvents && data.outputEvents) {
+            processMIDIEvents(data.inputEvents, data.outputEvents);
+        }
+        
+        return kResultOk;
+    }
+    
+    void processMIDIEvents(IEventList* input, IEventList* output) {
+        int32 numEvents = input->getEventCount();
+        
+        for (int32 i = 0; i < numEvents; i++) {
+            Event event;
+            if (input->getEvent(i, event) == kResultOk) {
+                processSingleEvent(event, output);
+            }
+        }
+    }
+    
+    void processSingleEvent(Event& event, IEventList* output) {
+        // Handle different event types
+        switch (event.type) {
+            case Event::kNoteOnEvent:
+                handleNoteOn(event, output);
+                break;
+                
+            case Event::kNoteOffEvent:
+                handleNoteOff(event, output);
+                break;
+                
+            case Event::kPolyPressureEvent:
+                handlePolyPressure(event, output);
+                break;
+                
+            case Event::kDataEvent: // MIDI CC, Pitchbend, etc.
+                handleDataEvent(event, output);
+                break;
+                
+            default:
+                // Pass through other events unchanged
+                output->addEvent(event);
+                break;
+        }
+    }
+    
+    void handleNoteOn(Event& event, IEventList* output) {
+        uint8_t noteNum = event.noteOn.pitch;
+        uint8_t velocity = (uint8_t)(event.noteOn.velocity * 127);
+        uint8_t inputChannel = event.busIndex; // Original MIDI channel (0-15)
+        
+        // Allocate voice channel (returns 0-14, maps to MIDI channels 2-16)
+        int voiceIdx = allocator.allocateVoice(noteNum, inputChannel);
+        
+        if (voiceIdx >= 0) {
+            // Create note-on event on voice channel
+            Event outEvent = event;
+            outEvent.busIndex = voiceIdx + 1; // MIDI channels 2-16 (bus index 1-15)
+            
+            output->addEvent(outEvent);
+            
+            // Apply any pending expression for this voice
+            flushPendingExpression(voiceIdx, output, event.sampleOffset);
+        }
+    }
+    
+    void handleNoteOff(Event& event, IEventList* output) {
+        uint8_t noteNum = event.noteOff.pitch;
+        
+        // Find which voice is playing this note
+        int voiceIdx = allocator.findVoiceByNote(noteNum);
+        
+        if (voiceIdx >= 0) {
+            // Create note-off event on correct voice channel
+            Event outEvent = event;
+            outEvent.busIndex = voiceIdx + 1; // MIDI channels 2-16
+            
+            output->addEvent(outEvent);
+            
+            // Release voice
+            allocator.releaseVoice(noteNum);
+        }
+    }
+    
+    void handlePolyPressure(Event& event, IEventList* output) {
+        uint8_t noteNum = event.polyPressure.pitch;
+        int voiceIdx = allocator.findVoiceByNote(noteNum);
+        
+        if (voiceIdx >= 0) {
+            VoiceState& voice = allocator.getVoice(voiceIdx);
+            voice.pressure = (uint8_t)(event.polyPressure.pressure * 127);
+            
+            // Forward to voice channel
+            Event outEvent = event;
+            outEvent.busIndex = voiceIdx + 1;
+            output->addEvent(outEvent);
+        } else {
+            // Note not active - store for next note-on
+            pendingPressure[noteNum] = (uint8_t)(event.polyPressure.pressure * 127);
+        }
+    }
+    
+    void handleDataEvent(Event& event, IEventList* output) {
+        // Parse MIDI data bytes
+        if (event.data.size < 2)
+            return;
+            
+        uint8_t status = event.data.bytes[0];
+        uint8_t data1 = event.data.bytes[1];
+        uint8_t data2 = (event.data.size > 2) ? event.data.bytes[2] : 0;
+        
+        uint8_t msgType = status & 0xF0;
+        uint8_t channel = status & 0x0F;
+        
+        switch (msgType) {
+            case 0xB0: // Control Change
+                handleCC(channel, data1, data2, event, output);
+                break;
+                
+            case 0xE0: // Pitch Bend
+                handlePitchBend(channel, data1, data2, event, output);
+                break;
+                
+            case 0xD0: // Channel Pressure
+                handleChannelPressure(channel, data1, event, output);
+                break;
+                
+            default:
+                // Pass through unchanged
+                output->addEvent(event);
+                break;
+        }
+    }
+    
+    void handleCC(uint8_t channel, uint8_t ccNum, uint8_t ccVal, 
+                  Event& event, IEventList* output) {
+        // CC74 is MPE timbre
+        if (ccNum == 74) {
+            // MPE expression - needs to be per-note
+            if (channel == 0 || channel == 15) {
+                // Master channel - store as pending
+                pendingTimbre = ccVal;
+            } else {
+                // Voice channel - update and forward
+                int voiceIdx = channel - 1; // Map MIDI ch 2-16 to voice 0-14
+                if (voiceIdx >= 0 && voiceIdx < 15) {
+                    VoiceState& voice = allocator.getVoice(voiceIdx);
+                    if (voice.active) {
+                        voice.timbre = ccVal;
+                        
+                        Event outEvent = event;
+                        outEvent.busIndex = voiceIdx + 1;
+                        output->addEvent(outEvent);
+                    }
+                }
+            }
+        } else {
+            // Other CCs - pass through or handle globally
+            output->addEvent(event);
+        }
+    }
+    
+    void handlePitchBend(uint8_t channel, uint8_t lsb, uint8_t msb,
+                         Event& event, IEventList* output) {
+        int32_t bendValue = ((msb << 7) | lsb) - 8192; // -8192 to +8191
+        
+        if (channel == 0 || channel == 15) {
+            // Master channel - store as pending
+            pendingPitchBend = bendValue;
+        } else {
+            // Voice channel - update and forward
+            int voiceIdx = channel - 1;
+            if (voiceIdx >= 0 && voiceIdx < 15) {
+                VoiceState& voice = allocator.getVoice(voiceIdx);
+                if (voice.active) {
+                    voice.pitchbend = bendValue;
+                    
+                    Event outEvent = event;
+                    outEvent.busIndex = voiceIdx + 1;
+                    output->addEvent(outEvent);
+                }
+            }
+        }
+    }
+    
+    void handleChannelPressure(uint8_t channel, uint8_t pressure,
+                               Event& event, IEventList* output) {
+        if (channel == 0 || channel == 15) {
+            // Master channel - store as pending
+            pendingPressure[255] = pressure; // Use 255 as "channel pressure" key
+        } else {
+            // Voice channel - update and forward
+            int voiceIdx = channel - 1;
+            if (voiceIdx >= 0 && voiceIdx < 15) {
+                VoiceState& voice = allocator.getVoice(voiceIdx);
+                if (voice.active) {
+                    voice.pressure = pressure;
+                    
+                    Event outEvent = event;
+                    outEvent.busIndex = voiceIdx + 1;
+                    output->addEvent(outEvent);
+                }
+            }
+        }
+    }
+    
+    void flushPendingExpression(int voiceIdx, IEventList* output, int32_t sampleOffset) {
+        VoiceState& voice = allocator.getVoice(voiceIdx);
+        
+        // Apply pending pitchbend
+        if (pendingPitchBend != 0) {
+            voice.pitchbend = pendingPitchBend;
+            
+            Event pbEvent;
+            pbEvent.type = Event::kDataEvent;
+            pbEvent.busIndex = voiceIdx + 1;
+            pbEvent.sampleOffset = sampleOffset;
+            
+            int16_t pbValue = pendingPitchBend + 8192;
+            pbEvent.data.bytes[0] = 0xE0 | (voiceIdx + 1);
+            pbEvent.data.bytes[1] = pbValue & 0x7F;
+            pbEvent.data.bytes[2] = (pbValue >> 7) & 0x7F;
+            pbEvent.data.size = 3;
+            
+            output->addEvent(pbEvent);
+            pendingPitchBend = 0;
+        }
+        
+        // Apply pending timbre
+        if (pendingTimbre != 64) {
+            voice.timbre = pendingTimbre;
+            
+            Event ccEvent;
+            ccEvent.type = Event::kDataEvent;
+            ccEvent.busIndex = voiceIdx + 1;
+            ccEvent.sampleOffset = sampleOffset;
+            ccEvent.data.bytes[0] = 0xB0 | (voiceIdx + 1);
+            ccEvent.data.bytes[1] = 74; // CC74
+            ccEvent.data.bytes[2] = pendingTimbre;
+            ccEvent.data.size = 3;
+            
+            output->addEvent(ccEvent);
+            pendingTimbre = 64;
+        }
+        
+        // Clear pending values after applying
+        pendingPressure.clear();
+    }
+    
+private:
+    MPEVoiceAllocator allocator;
+    
+    // Pending expression values (for master channel messages before note-on)
+    int32_t pendingPitchBend = 0;
+    uint8_t pendingTimbre = 64;
+    std::map<uint8_t, uint8_t> pendingPressure;
+};
+
+// ============================================================================
+// Usage Instructions & FL Studio Integration
+// ============================================================================
+
+/*
+
+HOW TO USE IN FL STUDIO:
+
+1. MIDI ROUTING SETUP:
+   
+   Hardware MIDI In -> FL Studio MIDI Input Port
+                           |
+                           v
+                    [Channel Rack]
+                           |
+                           v
+                  [MPE Translator VST3] <-- This plugin
+                           |
+                           v
+                    [Your Synth VST3]
+                    (Set to receive MIDI channels 2-16)
+
+2. FL STUDIO CONFIGURATION:
+
+   In Channel Rack:
+   - Add MPE Translator to a channel
+   - Set MIDI input to your MPE controller
+   - Add your synth (Serum, Vital, etc.) AFTER the translator
+   - Set synth to receive on channels 2-16
+
+3. SYNTH CONFIGURATION:
+
+   For multitimbral synths (Kontakt, Omnisphere):
+   - Load 15 instances of same patch on channels 2-16
+   - Each channel = one voice
+
+   For MPE-aware synths (Serum, Vital):
+   - Enable "Multi-Channel" or "MPE" mode
+   - Set channel range to 2-16
+
+4. BENEFITS OF THIS APPROACH:
+
+   ✅ No FL Studio code changes needed
+   ✅ Works TODAY with current FL Studio
+   ✅ Backward compatible - just don't load the plugin
+   ✅ Can A/B test MPE vs non-MPE instantly
+   ✅ Reusable with any DAW that supports VST3
+   ✅ Can save as channel preset for easy reuse
+
+5. LIMITATIONS:
+
+   ⚠️ Adds ~0.5ms latency (one audio buffer cycle)
+   ⚠️ Can't route to FL's internal generators (3xOsc, etc.) 
+       unless they support multi-channel input
+   ⚠️ VST3 plugin instances after translator must support 
+       multi-channel MIDI (most modern synths do)
+
+6. ADVANCED: MIDI OUTPUT TO HARDWARE
+
+   You can also use FL's MIDI Out to send the translated 
+   multi-channel MIDI to external hardware synths that 
+   support multi-timbral operation!
+
+   MPE Controller -> FL Studio -> MPE Translator -> MIDI Out -> Hardware Synth
+
+*/
+
+// ============================================================================
+// VST3 Factory & Entry Points
+// ============================================================================
+
+DEF_CLASS_IID(IEditController)
+DEF_CLASS_IID(IAudioProcessor)
+
+bool InitModule() { return true; }
+bool DeinitModule() { return true; }
+
+// Plugin entry point
+SMTG_EXPORT_SYMBOL IPluginFactory* PLUGIN_API GetPluginFactory() {
+    static PFactoryInfo factoryInfo(
+        "Your Company",
+        "https://yourcompany.com",
+        "mailto:info@yourcompany.com",
+        PFactoryInfo::kNoFlags
+    );
+    
+    static PClassInfo2 processorClass(
+        FUID(0x12345678, 0x12345678, 0x12345678, 0x12345678),
+        PClassInfo::kManyInstances,
+        kVstAudioEffectClass,
+        "MPE Translator",
+        Vst::kDistributable,
+        Vst::PlugType::kFxInstrument,
+        "1.0.0",
+        kVstVersionString,
+        PluginFactoryType::createInstance<MPETranslatorProcessor>
+    );
+    
+    static CPluginFactory factory(factoryInfo);
+    factory.registerClass(&processorClass);
+    
+    return &factory;
+}
